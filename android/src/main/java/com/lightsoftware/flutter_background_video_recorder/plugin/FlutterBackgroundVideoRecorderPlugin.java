@@ -66,6 +66,8 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
   private final Map<String, Boolean> permissions = new HashMap<>();
 
   private int mRecordingStatus = STATUS_STOPPED;
+  private boolean mBound = false;
+  private boolean mStartRequested = false;
 
   private boolean showInfoToast = false;
 
@@ -76,21 +78,23 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
       Log.i(TAG, "Connected to video recording service.");
       VideoRecorderService.LocalBinder binder = (VideoRecorderService.LocalBinder) service;
       mVideoRecordingService = binder.getServerInstance();
-      if (!mVideoRecordingService.getRecordingStatus()) {
+      if (mVideoRecordingService.getRecordingStatus()) {
+        mStartRequested = false;
+        mRecordingStatus = STATUS_RECORDING;
+      } else if (mStartRequested) {
+        mStartRequested = false;
         mVideoRecordingService.startVideoRecording();
       } else {
-        mRecordingStatus = STATUS_RECORDING;
-        Toast.makeText(
-                mVideoRecordingService.getApplicationContext(),
-                "Recording already in progress.",
-                Toast.LENGTH_SHORT
-        ).show();
+        Log.i(TAG, "Service is running without recording, stopping it.");
+        stopRecordingService();
       }
     }
 
     @Override
     public void onServiceDisconnected(ComponentName arg0) {
       Log.i(TAG, "Service disconnected");
+      mVideoRecordingService = null;
+      setStatus(STATUS_STOPPED);
     }
   };
 
@@ -124,6 +128,10 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
         break;
       case "startVideoRecording":
         if (mRecordingStatus == STATUS_STOPPED) {
+          if (mActivity == null) {
+            result.error(Integer.toString(12), "No activity", "Plugin is not attached to an activity");
+            break;
+          }
           checkPermissions();
           if (hasRecordingPermissions()) {
             startVideoRecordingService(call);
@@ -139,9 +147,11 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
         }
         break;
       case "stopVideoRecording":
-        if (mRecordingStatus == STATUS_RECORDING) {
+        if (mRecordingStatus == STATUS_RECORDING && mVideoRecordingService != null) {
           String mVideoFileName = mVideoRecordingService.stopVideoRecording();
-          mActivity.unbindService(mConnection);
+          unbindRecordingService();
+          mVideoRecordingService = null;
+          mRecordingStatus = STATUS_STOPPED;
           if (showInfoToast) {
             showToast("File saved: " + mVideoFileName);
           }
@@ -154,10 +164,51 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
           );
         }
         break;
+      case "resetVideoRecording":
+        stopRecordingService();
+        result.success(true);
+        break;
       default:
         result.notImplemented();
         break;
     }
+  }
+
+  /**
+   * Stops the recording service whatever state it is in and returns the plugin to
+   * STOPPED, so a new recording can be started.
+   */
+  private void stopRecordingService() {
+    mStartRequested = false;
+    configurationCall = null;
+    unbindRecordingService();
+    mVideoRecordingService = null;
+    mContext.stopService(new Intent(mContext, VideoRecorderService.class));
+    setStatus(STATUS_STOPPED);
+  }
+
+  private void bindRecordingService(Intent intent) {
+    if (mActivity == null || mBound) {
+      return;
+    }
+    mBound = mActivity.bindService(intent, mConnection, BIND_AUTO_CREATE);
+  }
+
+  private void unbindRecordingService() {
+    if (mActivity == null || !mBound) {
+      return;
+    }
+    mBound = false;
+    mActivity.unbindService(mConnection);
+  }
+
+  private void setStatus(int status) {
+    mRecordingStatus = status;
+    if (mEventSink == null) {
+      Log.i(TAG, "Event sink is null");
+      return;
+    }
+    mEventSink.success(status);
   }
 
   private void startVideoRecordingService(MethodCall call) {
@@ -172,8 +223,10 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
     backgroundServiceStartIntent.putExtra("CameraFacing", cameraFacing);
     backgroundServiceStartIntent.putExtra("NotificationTitle", notificationTitle);
     backgroundServiceStartIntent.putExtra("NotificationText", notificationText);
+    mRecordingStatus = STATUS_INITIALIZING;
+    mStartRequested = true;
     mActivity.startForegroundService(backgroundServiceStartIntent);
-    mActivity.bindService(backgroundServiceStartIntent, mConnection, BIND_AUTO_CREATE);
+    bindRecordingService(backgroundServiceStartIntent);
   }
 
   @Override
@@ -253,7 +306,9 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
 
   @Override
   public boolean onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
-    if (grantResults.length == 0) {
+    if (grantResults.length == 0
+            || (requestCode != REQUEST_CAMERA_AUDIO_PERMISSION_RESULT
+                && requestCode != REQUEST_READ_WRITE_PERMISSION_RESULT)) {
       return false;
     }
     switch (requestCode) {
@@ -281,7 +336,7 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
           this.permissions.put("READ", true);
         }
     }
-    if (hasRecordingPermissions()) {
+    if (configurationCall != null && hasRecordingPermissions() && mRecordingStatus == STATUS_STOPPED) {
       startVideoRecordingService(configurationCall);
       configurationCall = null;
     }
@@ -299,15 +354,14 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
     binding.addRequestPermissionsResultListener(this);
 
     if (isServiceRunning()) {
-      Intent backgroundServiceBindIntent = new Intent(mContext, VideoRecorderService.class);
-      mActivity.bindService(backgroundServiceBindIntent, mConnection, BIND_AUTO_CREATE);
+      bindRecordingService(new Intent(mContext, VideoRecorderService.class));
     }
   }
 
   @Override
   public void onDetachedFromActivityForConfigChanges() {
     Log.i(TAG, "Plugin detached from activity for config changes");
-    mActivity.unbindService(mConnection);
+    unbindRecordingService();
     mActivity = null;
   }
 
@@ -318,15 +372,14 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
     binding.addRequestPermissionsResultListener(this);
 
     if (isServiceRunning()) {
-      Intent backgroundServiceBindIntent = new Intent(mContext, VideoRecorderService.class);
-      mActivity.bindService(backgroundServiceBindIntent, mConnection, BIND_AUTO_CREATE);
+      bindRecordingService(new Intent(mContext, VideoRecorderService.class));
     }
   }
 
   @Override
   public void onDetachedFromActivity() {
     Log.i(TAG, "Plugin detached from activity");
-    mActivity.unbindService(mConnection);
+    unbindRecordingService();
     mActivity = null;
   }
 
@@ -356,37 +409,17 @@ public class FlutterBackgroundVideoRecorderPlugin extends BroadcastReceiver impl
     }
     switch (code) {
       case "RECORDING":
-        mRecordingStatus = STATUS_RECORDING;
-        if (mEventSink == null) {
-          Log.i(TAG, "Event sink is null");
-          return;
-        }
-        mEventSink.success(STATUS_RECORDING);
+        setStatus(STATUS_RECORDING);
         break;
       case "STOPPED":
-        mRecordingStatus = STATUS_STOPPED;
-        if (mEventSink == null) {
-          Log.i(TAG, "Event sink is null");
-          return;
-        }
-        mEventSink.success(STATUS_STOPPED);
+        setStatus(STATUS_STOPPED);
         break;
       case "INITIALIZING":
-        mRecordingStatus = STATUS_INITIALIZING;
-        if (mEventSink == null) {
-          Log.i(TAG, "Event sink is null");
-          return;
-        }
-        mEventSink.success(STATUS_INITIALIZING);
+        setStatus(STATUS_INITIALIZING);
         break;
       case "EXCEPTION":
-        mRecordingStatus = STATUS_EXCEPTION;
-        if (mEventSink == null) {
-          Log.i(TAG, "Event sink is null");
-          return;
-        }
-        mEventSink.success(STATUS_EXCEPTION);
-        Toast.makeText(mContext, "An exception occurred in recording service", Toast.LENGTH_SHORT).show();
+        setStatus(STATUS_EXCEPTION);
+        stopRecordingService();
         break;
       default:
         Toast.makeText(mContext, "Illegal broadcast received", Toast.LENGTH_SHORT).show();

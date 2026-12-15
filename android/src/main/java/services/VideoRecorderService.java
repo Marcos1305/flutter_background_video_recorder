@@ -58,9 +58,21 @@ public class VideoRecorderService extends Service {
             = new CameraDevice.StateCallback() {
         @Override
         public void onOpened(@NonNull CameraDevice camera) {
+            if (mFinished) {
+                camera.close();
+                return;
+            }
             mCameraDevice = camera;
-            startRecord();
-            mMediaRecorder.start();
+            if (!startRecord()) {
+                return;
+            }
+            try {
+                mMediaRecorder.start();
+            } catch (RuntimeException e) {
+                Log.e(TAG, "Failed to start media recorder: " + e);
+                destroyServiceOnException("Failed to start media recorder.");
+                return;
+            }
             Log.i(TAG, "Recording started");
             Intent broadcastIntent = new Intent();
             broadcastIntent.setAction(FlutterBackgroundVideoRecorderPlugin.RECORDING_RECEIVER);
@@ -73,14 +85,16 @@ public class VideoRecorderService extends Service {
 
         @Override
         public void onDisconnected(@NonNull CameraDevice camera) {
+            Log.e(TAG, "Camera disconnected");
             camera.close();
-            mCameraDevice = null;
+            destroyServiceOnException("Camera disconnected.");
         }
 
         @Override
         public void onError(@NonNull CameraDevice camera, int error) {
+            Log.e(TAG, "Camera error " + error);
             camera.close();
-            mCameraDevice = null;
+            destroyServiceOnException("Camera error " + error + ".");
         }
     };
 
@@ -100,6 +114,7 @@ public class VideoRecorderService extends Service {
     private String mVideoFileName;
 
     private boolean isRecording = false;
+    private boolean mFinished = false;
 
     private static final SparseIntArray ORIENTATIONS = new SparseIntArray();
     static {
@@ -123,6 +138,7 @@ public class VideoRecorderService extends Service {
     @Override
     public void onDestroy() {
         Log.i(TAG, "Service being destroyed");
+        releaseResources();
         super.onDestroy();
     }
 
@@ -163,6 +179,9 @@ public class VideoRecorderService extends Service {
     }
 
     public void startVideoRecording() {
+        if (mFinished) {
+            return;
+        }
         isRecording = true;
         Log.i(TAG, "Recorder initializing");
         Intent broadcastIntent = new Intent();
@@ -171,16 +190,34 @@ public class VideoRecorderService extends Service {
         broadcastIntent.putExtra("msg", "Initializing recorder");
         broadcastIntent.putExtra("code", "INITIALIZING");
         sendBroadcast(broadcastIntent);
+        if (mCameraId == null) {
+            Log.e(TAG, "No camera available for " + mCameraFacing);
+            destroyServiceOnException("No camera available.");
+            return;
+        }
         createVideoFile();
+        if (mFinished) {
+            return;
+        }
         connectCamera();
     }
 
+    /**
+     * Stops the recording, releases the camera and stops the service.
+     * Returns the recorded file, or null when the recorder could not finalize it.
+     */
     public String stopVideoRecording() {
-        mMediaRecorder.stop();
-        mMediaRecorder.reset();
-        mMediaRecorder = null;
-        closeCamera();
-        isRecording = false;
+        String videoFileName = mVideoFileName;
+        try {
+            if (mMediaRecorder == null) {
+                throw new IllegalStateException("Recorder already released");
+            }
+            mMediaRecorder.stop();
+        } catch (RuntimeException e) {
+            Log.e(TAG, "Failed to finalize recording: " + e);
+            videoFileName = null;
+        }
+        releaseResources();
         Log.i(TAG, "Recording stopped");
         Intent broadcastIntent = new Intent();
         broadcastIntent.setAction(FlutterBackgroundVideoRecorderPlugin.RECORDING_RECEIVER);
@@ -190,7 +227,18 @@ public class VideoRecorderService extends Service {
         sendBroadcast(broadcastIntent);
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
-        return mVideoFileName;
+        return videoFileName;
+    }
+
+    private void releaseResources() {
+        mFinished = true;
+        isRecording = false;
+        closeCamera();
+        if (mMediaRecorder != null) {
+            mMediaRecorder.reset();
+            mMediaRecorder.release();
+            mMediaRecorder = null;
+        }
     }
 
     private static class CompareSizeByArea implements Comparator<Size> {
@@ -231,7 +279,7 @@ public class VideoRecorderService extends Service {
             }
         } catch (CameraAccessException e) {
             Log.e(TAG, "Camera setup failed.  Make sure you have granted camera permissions and try again.");
-            destroyServiceOnException();
+            destroyServiceOnException("Camera setup failed.");
         }
     }
 
@@ -250,18 +298,18 @@ public class VideoRecorderService extends Service {
         CameraManager cameraManager = (CameraManager) getSystemService(Context.CAMERA_SERVICE);
         try {
             cameraManager.openCamera(mCameraId, mCameraDeviceStateCallback, null);
-        } catch (CameraAccessException | SecurityException e) {
-            Log.e(TAG, "Failed to connect to camera.");
+        } catch (CameraAccessException | SecurityException | IllegalArgumentException e) {
+            Log.e(TAG, "Failed to connect to camera: " + e);
             Toast.makeText(
                     getApplicationContext(),
                     "Conexão com a câmera falhou.  Verifique se você concedeu permissões de câmera e tente novamente.",
                     Toast.LENGTH_SHORT
             ).show();
-            destroyServiceOnException();
+            destroyServiceOnException("Failed to connect to camera.");
         }
     }
 
-    private void startRecord() {
+    private boolean startRecord() {
         try {
             setupMediaRecorder();
             Surface recordSurface = mMediaRecorder.getSurface();
@@ -273,30 +321,34 @@ public class VideoRecorderService extends Service {
                     new CameraCaptureSession.StateCallback() {
                         @Override
                         public void onConfigured(@NonNull CameraCaptureSession cameraCaptureSession) {
+                            if (mCameraDevice == null) {
+                                return;
+                            }
                             try {
                                 cameraCaptureSession.setRepeatingRequest(
                                         mCaptureRequestBuilder.build(),
                                         null,
                                         null
                                 );
-                            } catch (CameraAccessException e) {
+                            } catch (CameraAccessException | IllegalStateException e) {
                                 Log.e(TAG, e.toString());
+                                destroyServiceOnException("Failed to start capture.");
                             }
                         }
 
                         @Override
                         public void onConfigureFailed(@NonNull CameraCaptureSession cameraCaptureSession) {
-                            Toast.makeText(
-                                    getApplicationContext(),
-                                    "Failed to create capture session",
-                                    Toast.LENGTH_SHORT
-                            ).show();
+                            Log.e(TAG, "Failed to create capture session");
+                            destroyServiceOnException("Failed to create capture session.");
                         }
                     },
                     null
             );
-        } catch (IOException | CameraAccessException e) {
+            return true;
+        } catch (IOException | CameraAccessException | IllegalStateException e) {
             Log.e(TAG, e.toString());
+            destroyServiceOnException("Failed to setup recording.");
+            return false;
         }
     }
 
@@ -359,7 +411,7 @@ public class VideoRecorderService extends Service {
                     "Failed to create target file. Make sure you have granted file permissions and try again.",
                     Toast.LENGTH_SHORT
             ).show();
-            destroyServiceOnException();
+            destroyServiceOnException("Failed to create target file.");
         }
     }
 
@@ -394,11 +446,19 @@ public class VideoRecorderService extends Service {
         return isRecording;
     }
 
-    private void destroyServiceOnException() {
+    /**
+     * Releases the camera and the recorder, tells the plugin the recording failed
+     * and stops the service, so a new recording can be started afterwards.
+     */
+    private void destroyServiceOnException(String reason) {
+        if (mFinished) {
+            return;
+        }
+        releaseResources();
         Intent broadcastIntent = new Intent();
         broadcastIntent.setAction(FlutterBackgroundVideoRecorderPlugin.RECORDING_RECEIVER);
         broadcastIntent.addCategory(Intent.CATEGORY_DEFAULT);
-        broadcastIntent.putExtra("msg", "An exception occurred in the recording service.");
+        broadcastIntent.putExtra("msg", reason);
         broadcastIntent.putExtra("code", "EXCEPTION");
         sendBroadcast(broadcastIntent);
         this.stopForeground(STOP_FOREGROUND_REMOVE);

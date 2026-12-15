@@ -21,6 +21,12 @@ class FlutterBackgroundVideoRecorder {
     return FlutterBackgroundVideoRecorderPlatform.instance.stopVideoRecording();
   }
 
+  // Stop the recording service whatever state it is in, discarding any
+  // recording in progress, so a new recording can be started
+  Future<bool?> resetVideoRecording() {
+    return FlutterBackgroundVideoRecorderPlatform.instance.resetVideoRecording();
+  }
+
   /// Get current state of video recorder as a stream
   /// * States are denoted by integer numbers
   ///    - 1: Recording has started

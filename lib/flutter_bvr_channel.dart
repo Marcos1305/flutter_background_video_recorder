@@ -51,4 +51,9 @@ class FlutterBVRChannel extends FlutterBackgroundVideoRecorderPlatform {
   Future<String?> stopVideoRecording() async {
     return await _methodChannel.invokeMethod<String?>("stopVideoRecording");
   }
+
+  @override
+  Future<bool?> resetVideoRecording() async {
+    return await _methodChannel.invokeMethod<bool?>("resetVideoRecording");
+  }
 }

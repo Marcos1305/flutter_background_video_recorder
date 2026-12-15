@@ -66,4 +66,10 @@ abstract class FlutterBackgroundVideoRecorderPlatform
   Future<String?> stopVideoRecording() {
     throw UnimplementedError('stopVideoRecording() has not been implemented.');
   }
+
+  /// Stops the recording service whatever state it is in, discarding any
+  /// recording in progress, and returns the recorder to the stopped state.
+  Future<bool?> resetVideoRecording() {
+    throw UnimplementedError('resetVideoRecording() has not been implemented.');
+  }
 }
