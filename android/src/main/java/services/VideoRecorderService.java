@@ -166,7 +166,14 @@ public class VideoRecorderService extends Service {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             startForeground(SERVICE_ID, notification);
         } else {
-            startForeground(SERVICE_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            // Without the camera type, Android 14+ cuts the camera as soon as the
+            // app leaves the foreground (e.g. the screen turns off).
+            startForeground(
+                    SERVICE_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                            | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            );
         }
         setupCameraAndTargetFolder();
         Log.i(TAG, "Recording service started in foreground");
